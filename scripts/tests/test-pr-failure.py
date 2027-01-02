@@ -322,12 +322,12 @@ class SameFailure(unittest.TestCase):
         self.assertEqual(prf.same_failure(a, b)[0], "job_only")
 
 
-def ref(match, tests=()):
-    return {"match": match, "job_id": 1, "common": list(tests),
-            "covers": {"tests": list(tests), "panic": match == "same_panic"}}
-
-
-WIN_TEST = "TestDispatcher_PinnedPrivilegeLookupFailure_IsRetriedNotEnded"
+def ref(match, facts=None):
+    """A run with the same failure; a strong match has every failure of `facts`."""
+    cov = prf.covers(facts, facts) if facts else prf.NO_COVER
+    if match not in prf.STRONG:
+        cov = dict(cov, tests=[])
+    return {"match": match, "job_id": 1, "common": [], "covers": cov}
 
 
 class Classify(unittest.TestCase):
@@ -341,19 +341,19 @@ class Classify(unittest.TestCase):
     def test_hung_test_is_not_a_budget_timeout(self):
         f = prf.parse_log(["panic: test timed out after 10m0s\n", "\trunning tests:\n", "\t\tTestSlow (9m58s)\n"])
         self.assertEqual(prf.classify_leg(f, self.none, [], [])[0], prf.UNKNOWN)
-        self.assertEqual(prf.classify_leg(f, self.none, [], [ref("same_test", ["TestSlow"])])[0], prf.LIKELY_BASE_DEFECT)
+        self.assertEqual(prf.classify_leg(f, self.none, [], [ref("same_test", f)])[0], prf.LIKELY_BASE_DEFECT)
 
     def test_same_failure_on_base_or_queue_wins_over_the_diff(self):
-        self.assertEqual(prf.classify_leg(parse(WIN_6876), self.file, [ref("same_test", [WIN_TEST])], [])[0],
+        self.assertEqual(prf.classify_leg(parse(WIN_6876), self.file, [ref("same_test", parse(WIN_6876))], [])[0],
                          prf.LIKELY_BASE_DEFECT)
 
     def test_failing_file_in_the_diff(self):
         self.assertEqual(prf.classify_leg(parse(WIN_6876), self.file, [], [])[0], prf.IN_SLICE)
         # another open PR with the same failure does not outweigh the diff
-        self.assertEqual(prf.classify_leg(parse(WIN_6876), self.file, [], [ref("same_test", [WIN_TEST])])[0], prf.IN_SLICE)
+        self.assertEqual(prf.classify_leg(parse(WIN_6876), self.file, [], [ref("same_test", parse(WIN_6876))])[0], prf.IN_SLICE)
 
     def test_same_failure_on_another_open_pr(self):
-        self.assertEqual(prf.classify_leg(parse(WIN_6876), self.none, [], [ref("same_test", [WIN_TEST])])[0],
+        self.assertEqual(prf.classify_leg(parse(WIN_6876), self.none, [], [ref("same_test", parse(WIN_6876))])[0],
                          prf.LIKELY_BASE_DEFECT)
 
     def test_job_only_matches_are_not_evidence(self):
@@ -363,9 +363,9 @@ class Classify(unittest.TestCase):
     def test_weak_match_counts_only_after_the_diff_check(self):
         f = parse(REST_6883)
         for weak in ("same_file", "same_error"):
-            self.assertEqual(prf.classify_leg(f, self.none, [], [ref(weak)])[0], prf.LIKELY_BASE_DEFECT)
-            self.assertEqual(prf.classify_leg(f, self.none, [ref(weak)], [])[0], prf.LIKELY_BASE_DEFECT)
-            self.assertEqual(prf.classify_leg(f, self.file, [ref(weak)], [ref(weak)])[0], prf.IN_SLICE)
+            self.assertEqual(prf.classify_leg(f, self.none, [], [ref(weak, f)])[0], prf.LIKELY_BASE_DEFECT)
+            self.assertEqual(prf.classify_leg(f, self.none, [ref(weak, f)], [])[0], prf.LIKELY_BASE_DEFECT)
+            self.assertEqual(prf.classify_leg(f, self.file, [ref(weak, f)], [ref(weak, f)])[0], prf.IN_SLICE)
 
     def test_job_time_limit_with_the_package_in_the_diff_is_unknown(self):
         f = prf.parse_log(["FAIL\tgithub.com/cfgis/cfgms/pkg/x\t1.0s\n",
@@ -828,6 +828,7 @@ class ReadErrors(unittest.TestCase):
         a, logs = self.weak_world()
         a[self.R + "actions/workflows/4/runs?event=merge_group&status=failure&per_page=10"] = {
             "workflow_runs": [{"id": 70, "head_branch": "gh-readonly-queue/develop/pr-8-abc"}]}
+        self.queue_all(a, [])
         a[self.R + "actions/runs/70/jobs?filter=all&per_page=100"] = {"jobs": [
             {"id": 71, "name": "leg", "conclusion": "failure"}, {"id": 72, "name": "leg", "conclusion": "success"}]}
         logs[self.R + "actions/jobs/71/logs"] = self.SAME_ERR
@@ -839,9 +840,13 @@ class ReadErrors(unittest.TestCase):
     def build(self, a, logs, status=None):
         return prf.Report(self.Gh(a, logs, status), "o/cfgms", "develop", 5, retry_sleep=0).build()
 
+    def queue_all(self, a, runs):
+        a[self.R + "actions/workflows/4/runs?event=merge_group&per_page=100"] = {"workflow_runs": runs}
+
     def with_queue_failure(self, a, logs, log, branch="gh-readonly-queue/develop/pr-8-abc"):
         a[self.R + "actions/workflows/4/runs?event=merge_group&status=failure&per_page=10"] = {
             "workflow_runs": [{"id": 70, "head_branch": branch}]}
+        self.queue_all(a, [])
         a[self.R + "actions/runs/70/jobs?filter=all&per_page=100"] = {"jobs": [
             {"id": 71, "name": "leg", "conclusion": "failure"}]}
         logs[self.R + "actions/jobs/71/logs"] = log
@@ -939,11 +944,45 @@ class ReadErrors(unittest.TestCase):
             {"id": 72, "head_sha": on_top, "head_branch": q % (10, own)},
             {"id": 71, "head_sha": own, "head_branch": q % (5, "0" * 40)},
             {"id": 74, "head_sha": other, "head_branch": q % (12, "0" * 40)}]}
+        self.queue_all(a, [])
         for i in (71, 72, 73, 74):
             a[self.R + "actions/runs/%d/jobs?filter=all&per_page=100" % i] = {"jobs": [
                 {"id": i * 10, "name": "leg", "conclusion": "failure"}]}
             logs[self.R + "actions/jobs/%d/logs" % (i * 10)] = self.SAME_ERR
         self.assertEqual([r["run_id"] for r in self.build(a, logs)["legs"][0]["base_refs"]], [74])
+        # the own entry and the one on it did not fail: only the list of every result has them
+        key = self.R + "actions/workflows/4/runs?event=merge_group&status=failure&per_page=10"
+        every = a[key]["workflow_runs"]
+        a[key] = {"workflow_runs": [every[0], every[3]]}
+        self.queue_all(a, every)
+        self.assertEqual([r["run_id"] for r in self.build(a, logs)["legs"][0]["base_refs"]], [74])
+        # that list cannot be read: no queue entry is evidence
+        del a[self.R + "actions/workflows/4/runs?event=merge_group&per_page=100"]
+        self.assertEqual(self.build(a, logs)["legs"][0]["base_refs"], [])
+
+    def test_a_shared_flake_does_not_hide_a_build_or_a_nameless_package(self):
+        pkg = "FAIL\tgithub.com/cfgis/cfgms/pkg/z"
+        for extra, changed, missing in (
+                (["pkg/z/caller.go:10:5: undefined: api.Old\n", pkg + " [build failed]\n"], "pkg/api/api.go", "pkg/z/caller.go, build of pkg/z"),
+                ([pkg + " [build failed]\n"], "pkg/api/api.go", "build of pkg/z"),
+                ([pkg + "\t0.1s\n"], "pkg/z/z.go", "package pkg/z"),
+                (["panic: test timed out after 10m0s\n", "\trunning tests:\n", "\t\tTestQ (2s)\n"], "docs/a.md", "timeout")):
+            a, logs = self.weak_world(leg_log=self.FLAKE + extra)
+            self.with_queue_failure(a, logs, self.FLAKE)
+            a[self.R + "pulls/5/files?per_page=100&page=1"] = [{"filename": changed}]
+            rep = self.build(a, logs)
+            self.assertEqual(rep["classification"], prf.UNKNOWN, extra)
+            self.assertIn("not seen: " + missing, rep["legs"][0]["reason"])
+            self.with_queue_failure(a, logs, self.FLAKE + extra)
+            self.assertEqual(self.build(a, logs)["classification"], prf.LIKELY_BASE_DEFECT, extra)
+
+    def test_a_package_that_only_failed_a_test_elsewhere_does_not_explain_a_build_failure(self):
+        pkg = "FAIL\tgithub.com/cfgis/cfgms/pkg/z"
+        a, logs = self.weak_world(leg_log=self.FLAKE + [pkg + " [build failed]\n"])
+        self.with_queue_failure(a, logs, self.FLAKE + [pkg + "\t0.1s\n"])
+        rep = self.build(a, logs)
+        self.assertEqual(rep["classification"], prf.UNKNOWN)
+        self.assertIn("not seen: build of pkg/z", rep["legs"][0]["reason"])
 
     def test_unreadable_log_and_lists(self):
         R = "repos/o/cfgms/"

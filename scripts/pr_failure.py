@@ -81,6 +81,7 @@ ERROR_LINES_PER_LEG = 40  # log lines reported for one job
 DATA_CAP = 16000          # characters of the whole data block
 TESTS_PER_LEG = 20
 HUNG_TEST_SECS = 60.0     # a test running this long at the alarm hung
+MAX_TESTS = 200        # failing tests kept for one job log
 MQ_RUNS = 10              # failed merge-queue runs looked at, per workflow
 PUSH_RUNS = 5             # failed base-branch push runs looked at, per workflow
 OPEN_PRS = 30             # open pull requests looked at
@@ -124,6 +125,7 @@ _SAFE_NAME = re.compile(r"^[A-Za-z0-9_./#=+,:\-\[\]]{1,200}$")
 # header, `created by`, `[signal ...]`, a blank line or `exit status N`.
 _STACK_LINE = re.compile(r"^(?:\s|goroutine \d+ \[|created by |\[signal |exit status \d+$|$|[\w./*()\-\[\]{}]+\(.*\)$)")
 _JOB_NAME_BAD = re.compile(r"[^A-Za-z0-9 _./()#=+,:\[\]-]")
+_BUILD_FAILED = re.compile(r"\[(?:build|setup) failed\]")
 _QUEUE_BASE = re.compile(r"/pr-\d+-([0-9a-f]{40})$")
 _SCRIPT_ECHO = re.compile(r"^(?:\x1b)?\[36;1m")
 _GO_DUR = re.compile(r"([\d.]+)(h|ms|µs|us|ns|m|s)")
@@ -253,6 +255,7 @@ class LogFacts:
         self.panics = []         # [{message, frames: [{func, file, line}]}]
         self.timeout = None      # {after, running: [[name, secs]]}
         self.packages = []       # failed packages, repo-relative dirs
+        self.build_failed = []   # of those, the ones that did not build or start
         self.files = []          # repo-relative files named in failures
         self.compile_files = []  # of those, the files of compiler / vet / gate lines
         self.test_file_refs = []  # bare `x_test.go` names
@@ -479,7 +482,7 @@ def parse_log(lines, repo_name="cfgms", module=DEFAULT_MODULE):
                 add_excerpt(line)
                 continue
             t = {"name": name, "secs": float(m.group(2)), "details": []}
-            if len(facts.tests) < 200:
+            if len(facts.tests) < MAX_TESTS:
                 facts.tests.append(t)
             add_excerpt(line)
             state = ("test", t, 0)
@@ -501,6 +504,8 @@ def parse_log(lines, repo_name="cfgms", module=DEFAULT_MODULE):
             d = pkg_dir(m.group(1))
             if d and d not in facts.packages:
                 facts.packages.append(d)
+            if d and _BUILD_FAILED.search(line) and d not in facts.build_failed:
+                facts.build_failed.append(d)
             add_excerpt(line)
             continue
         m = _BUDGET.match(line)
@@ -621,10 +626,19 @@ def same_failure(a, b):
     return "job_only", []
 
 
+NO_COVER = {"tests": [], "panic": False, "timeout": False, "files": [], "packages": [], "builds": []}
+
+
 def covers(a, b):
     """What of job log a's failures is also in job log b."""
-    return {"tests": sorted(set(a.top_tests()) & set(b.top_tests())),
-            "panic": a.panic_func() is not None and a.panic_func() == b.panic_func()}
+    def both(x, y):
+        return sorted(set(x) & set(y))
+    return {"tests": both(a.top_tests(), b.top_tests()),
+            "panic": a.panic_func() is not None and a.panic_func() == b.panic_func(),
+            "timeout": a.timeout_kind() == "budget" and b.timeout_kind() == "budget",
+            "files": both(a.compile_files, b.compile_files),
+            "packages": both(a.packages, b.packages),
+            "builds": both(a.build_failed, b.build_failed)}
 
 
 # --- classify -------------------------------------------------------------
@@ -634,16 +648,30 @@ def _matched(refs, levels=STRONG):
     return [r for r in refs if r["match"] in levels]
 
 
-def unexplained(facts, refs):
-    """The leg's failures that no strong match in refs has: test names, "panic",
-    "unprintable tests". A shared flake does not explain the other failures."""
-    strong = _matched(refs)
-    seen = {t for r in strong for t in r["covers"]["tests"]}
-    out = [t for t in facts.top_tests() if t not in seen]
-    if facts.panic_func() is not None and not any(r["covers"]["panic"] for r in strong):
+def unexplained(facts, refs, levels=STRONG):
+    """The leg's failures that no match in refs has. A shared flake does not
+    explain the other failures: another test, a panic, a shard out of time, a
+    compile or check error, a package that failed (with or without a named
+    test), or a name that was dropped."""
+    got = [r["covers"] for r in _matched(refs, levels)]
+
+    def left(mine, key):
+        seen = {x for c in got for x in c[key]}
+        return [x for x in mine if x not in seen]
+    out = left(facts.top_tests(), "tests")
+    if facts.panic_func() is not None and not any(c["panic"] for c in got):
         out.append("panic")
+    if facts.timeout_kind() == "budget" and not any(c["timeout"] for c in got):
+        out.append("timeout")
+    out += left(facts.compile_files, "files")
+    out += ["build of " + d for d in left(facts.build_failed, "builds")]
+    out += ["package " + d for d in left(facts.packages, "packages") if d not in facts.build_failed]
     if facts.unsafe_tests:
         out.append("unprintable tests")
+    if facts.unsafe_paths:
+        out.append("unprintable paths")
+    if len(facts.tests) >= MAX_TESTS:
+        out.append("tests after the first %d" % MAX_TESTS)
     return out
 
 
@@ -686,7 +714,7 @@ def classify_leg(facts, diff, base_refs, pr_refs):
     if _matched(refs) and not left:
         return LIKELY_BASE_DEFECT, "the same failure is on another open pull request, and no failing file is in the diff"
     weak = _matched(refs, WEAK)
-    if weak and len(left) <= 1:
+    if weak and len(unexplained(facts, refs, STRONG + WEAK)) <= 1:
         return LIKELY_BASE_DEFECT, ("a failure in the same test file or with the same error is on another run (%s), "
                                     "and no failing file is in the diff" % weak[0]["match"])
     if _matched(refs) or weak:
@@ -804,7 +832,7 @@ class Report:
     def compare(self, leg_facts, job_id):
         other = self.log_facts(job_id)
         if other.read_error:
-            return "log_unreadable", [], {"tests": [], "panic": False}
+            return "log_unreadable", [], NO_COVER
         return same_failure(leg_facts, other) + (covers(leg_facts, other),)
 
     def base_refs(self, name, run_id, facts):
@@ -827,12 +855,18 @@ class Report:
             # A queue entry stands on the entry before it: its branch name ends
             # with that commit. An entry on top of this PR's own entry holds this
             # PR's change, so its failure says nothing about the base branch.
+            # That entry may have passed or been cancelled, so the runs of every
+            # result are read to find it.
             listed = (mq.get("workflow_runs") or [])[:MQ_RUNS]
-            mine = {r.get("head_sha") for r in listed if own in (r.get("head_branch") or "")}
+            every = list(listed)
+            if listed:
+                late = self.read_json(self.api("actions/workflows/%d/runs?event=merge_group&per_page=100" % wid))
+                every += late.get("workflow_runs") or []
+            mine = {r.get("head_sha") for r in every if own in (r.get("head_branch") or "") and r.get("head_sha")}
             grew = True
             while grew:
                 grew = False
-                for r in listed:
+                for r in every:
                     m = _QUEUE_BASE.search(r.get("head_branch") or "")
                     if m and m.group(1) in mine and r.get("head_sha") not in mine:
                         mine.add(r.get("head_sha"))
@@ -867,7 +901,7 @@ class Report:
                 match, common, cov = self.compare(facts, int(j["id"]))
                 compares += 1
             else:
-                match, common, cov = "not_compared", [], {"tests": [], "panic": False}
+                match, common, cov = "not_compared", [], NO_COVER
             m = re.search(r"/pr-(\d+)-", r.get("head_branch") or "")
             refs.append({"kind": kind, "run_id": int(r["id"]), "job_id": int(j["id"]),
                          "pr": int(m.group(1)) if m else None, "match": match, "common": common, "covers": cov,
@@ -916,7 +950,7 @@ class Report:
                 match, common, cov = self.compare(facts, job_id)
                 compares += 1
             else:
-                match, common, cov = "not_compared", [], {"tests": [], "panic": False}
+                match, common, cov = "not_compared", [], NO_COVER
             refs.append({"pr": p.get("number"), "run_id": run_id, "job_id": job_id,
                          "match": match, "common": common, "covers": cov})
         return refs, read, failed
