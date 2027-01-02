@@ -239,7 +239,7 @@
 #                                   whether the failing files are in the diff, whether the same job
 #                                   and test failed on merge-queue / base-branch runs or other open
 #                                   PRs; a leg class and CLASSIFICATION:<pr>:IN_SLICE |
-#                                   LIKELY_DEVELOP_DEFECT | TIMEOUT_BUDGET | UNKNOWN | NONE (exit 0).
+#                                   LIKELY_BASE_DEFECT | TIMEOUT_BUDGET | UNKNOWN | NONE (exit 0).
 #                                   An aggregate (Build Gate, unit-tests) is listed with its legs.
 #                                   PR_FAILURE_FAILED:<pr>:pr_read|checks_read (exit 1), usage (exit 2)
 #   rerun <PR_NUM> [comment_body]   Rerun failed CI jobs; optional audit comment

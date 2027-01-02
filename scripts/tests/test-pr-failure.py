@@ -5,7 +5,7 @@ Tests: scripts/pr_failure.py, `po-act.sh pr-failure <PR>` (cfgms-tooling #151).
 A read-only report on why a cfgms pull request's checks are red: the failed
 jobs, their failing tests and first error lines, whether the failing files are
 in the diff, whether the same failure is on merge-queue / base-branch runs or on
-other open pull requests, and a class (IN_SLICE, LIKELY_DEVELOP_DEFECT,
+other open pull requests, and a class (IN_SLICE, LIKELY_BASE_DEFECT,
 TIMEOUT_BUDGET, UNKNOWN).
 
 The job logs and GitHub answers are recorded fixtures
@@ -337,11 +337,11 @@ class Classify(unittest.TestCase):
     def test_hung_test_is_not_a_budget_timeout(self):
         f = prf.parse_log(["panic: test timed out after 10m0s\n", "\trunning tests:\n", "\t\tTestSlow (9m58s)\n"])
         self.assertEqual(prf.classify_leg(f, self.none, [], [])[0], prf.UNKNOWN)
-        self.assertEqual(prf.classify_leg(f, self.none, [], [ref("same_test")])[0], prf.LIKELY_DEVELOP_DEFECT)
+        self.assertEqual(prf.classify_leg(f, self.none, [], [ref("same_test")])[0], prf.LIKELY_BASE_DEFECT)
 
-    def test_same_failure_on_develop_or_queue_wins_over_the_diff(self):
+    def test_same_failure_on_base_or_queue_wins_over_the_diff(self):
         self.assertEqual(prf.classify_leg(parse(WIN_6876), self.file, [ref("same_test")], [])[0],
-                         prf.LIKELY_DEVELOP_DEFECT)
+                         prf.LIKELY_BASE_DEFECT)
 
     def test_failing_file_in_the_diff(self):
         self.assertEqual(prf.classify_leg(parse(WIN_6876), self.file, [], [])[0], prf.IN_SLICE)
@@ -350,7 +350,7 @@ class Classify(unittest.TestCase):
 
     def test_same_failure_on_another_open_pr(self):
         self.assertEqual(prf.classify_leg(parse(WIN_6876), self.none, [], [ref("same_test")])[0],
-                         prf.LIKELY_DEVELOP_DEFECT)
+                         prf.LIKELY_BASE_DEFECT)
 
     def test_job_only_matches_are_not_evidence(self):
         for refs in ([ref("job_only")], [ref("log_unreadable")], [ref("not_compared")]):
@@ -359,8 +359,8 @@ class Classify(unittest.TestCase):
     def test_weak_match_counts_only_after_the_diff_check(self):
         f = parse(REST_6883)
         for weak in ("same_file", "same_error"):
-            self.assertEqual(prf.classify_leg(f, self.none, [], [ref(weak)])[0], prf.LIKELY_DEVELOP_DEFECT)
-            self.assertEqual(prf.classify_leg(f, self.none, [ref(weak)], [])[0], prf.LIKELY_DEVELOP_DEFECT)
+            self.assertEqual(prf.classify_leg(f, self.none, [], [ref(weak)])[0], prf.LIKELY_BASE_DEFECT)
+            self.assertEqual(prf.classify_leg(f, self.none, [ref(weak)], [])[0], prf.LIKELY_BASE_DEFECT)
             self.assertEqual(prf.classify_leg(f, self.file, [ref(weak)], [ref(weak)])[0], prf.IN_SLICE)
 
     def test_job_time_limit_with_the_package_in_the_diff_is_unknown(self):
@@ -381,8 +381,8 @@ class Classify(unittest.TestCase):
     def test_overall(self):
         self.assertEqual(prf.overall([]), prf.NONE)
         self.assertEqual(prf.overall([prf.TIMEOUT_BUDGET, prf.IN_SLICE]), prf.IN_SLICE)
-        self.assertEqual(prf.overall([prf.TIMEOUT_BUDGET, prf.UNKNOWN, prf.LIKELY_DEVELOP_DEFECT]), prf.UNKNOWN)
-        self.assertEqual(prf.overall([prf.TIMEOUT_BUDGET, prf.LIKELY_DEVELOP_DEFECT]), prf.LIKELY_DEVELOP_DEFECT)
+        self.assertEqual(prf.overall([prf.TIMEOUT_BUDGET, prf.UNKNOWN, prf.LIKELY_BASE_DEFECT]), prf.UNKNOWN)
+        self.assertEqual(prf.overall([prf.TIMEOUT_BUDGET, prf.LIKELY_BASE_DEFECT]), prf.LIKELY_BASE_DEFECT)
         self.assertEqual(prf.overall([prf.TIMEOUT_BUDGET]), prf.TIMEOUT_BUDGET)
 
 
@@ -477,7 +477,7 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("  in_diff: none", out)
         self.assertIn("#6875 job 147285894631 same_test " + WIN_TEST, out)
         self.assertIn("AGGREGATE:147276665689:run=48005729758:required=yes:legs=147271595389:name=Build Gate", out)
-        self.assertTrue(out.rstrip().endswith("CLASSIFICATION:6876:LIKELY_DEVELOP_DEFECT"), out)
+        self.assertTrue(out.rstrip().endswith("CLASSIFICATION:6876:LIKELY_BASE_DEFECT"), out)
         self.assert_read_only(calls)
 
     def test_shard_timeout_6870_on_an_older_head(self):
@@ -504,7 +504,7 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         rep = json.loads(r.stdout)
         leg = [j for j in rep["legs"] if j["job_id"] == REST_6883][0]
-        self.assertEqual(leg["class"], "LIKELY_DEVELOP_DEFECT")
+        self.assertEqual(leg["class"], "LIKELY_BASE_DEFECT")
         self.assertEqual(leg["diff"]["level"], "none")
         by_pr = {x["pr"]: x for x in leg["pr_refs"]}
         self.assertEqual(by_pr[6882]["match"], "same_file")
@@ -532,11 +532,11 @@ class EndToEnd(unittest.TestCase):
         r, _ = self.run_cmd("pr6876", "--json", "6876")
         self.assertEqual(r.returncode, 0, r.stderr)
         rep = json.loads(r.stdout)
-        self.assertEqual(rep["classification"], "LIKELY_DEVELOP_DEFECT")
+        self.assertEqual(rep["classification"], "LIKELY_BASE_DEFECT")
         self.assertEqual(rep["head"], "383a7d896162f174af1fb0f8f231dab7069c421d")
         leg = rep["legs"][0]
         self.assertEqual(leg["job_id"], WIN_6876)
-        self.assertEqual(leg["class"], "LIKELY_DEVELOP_DEFECT")
+        self.assertEqual(leg["class"], "LIKELY_BASE_DEFECT")
         self.assertEqual([t["name"] for t in leg["log"]["tests"]], [WIN_TEST])
         self.assertEqual(leg["pr_refs"][0]["pr"], 6875)
         self.assertEqual(rep["aggregates"][0]["legs"], [WIN_6876])
@@ -761,7 +761,7 @@ class ReadErrors(unittest.TestCase):
         a, logs = self.weak_world()
         rep = prf.Report(self.Gh(a, logs), "o/cfgms", "develop", 5, retry_sleep=0).build()
         self.assertEqual(rep["legs"][0]["pr_refs"][0]["match"], "same_error")
-        self.assertEqual(rep["legs"][0]["class"], prf.LIKELY_DEVELOP_DEFECT)
+        self.assertEqual(rep["legs"][0]["class"], prf.LIKELY_BASE_DEFECT)
 
     def test_unreadable_diff_makes_the_weak_match_unknown(self):
         a, logs = self.weak_world()
@@ -816,7 +816,7 @@ class ReadErrors(unittest.TestCase):
         a, logs = self.weak_world(leg_name="leg\nCLASSIFICATION:5:IN_SLICE\rX")
         text = prf.render_text(prf.Report(self.Gh(a, logs), "o/cfgms", "develop", 5, retry_sleep=0).build())
         self.assertEqual([ln for ln in text.splitlines() if ln.startswith("CLASSIFICATION:")],
-                         ["CLASSIFICATION:5:LIKELY_DEVELOP_DEFECT"])
+                         ["CLASSIFICATION:5:LIKELY_BASE_DEFECT"])
         self.assertIn("LEG:51:run=9:required=no:name=legCLASSIFICATION:5:IN_SLICEX", text)
 
     def test_develop_runs_are_read_with_every_attempt(self):
@@ -829,8 +829,8 @@ class ReadErrors(unittest.TestCase):
         logs[self.R + "actions/jobs/71/logs"] = self.SAME_ERR
         rep = prf.Report(self.Gh(a, logs), "o/cfgms", "develop", 5, retry_sleep=0).build()
         leg = rep["legs"][0]
-        self.assertEqual([(r["job_id"], r["pr"], r["match"]) for r in leg["develop_refs"]], [(71, 8, "same_test")])
-        self.assertEqual(leg["class"], prf.LIKELY_DEVELOP_DEFECT)
+        self.assertEqual([(r["job_id"], r["pr"], r["match"]) for r in leg["base_refs"]], [(71, 8, "same_test")])
+        self.assertEqual(leg["class"], prf.LIKELY_BASE_DEFECT)
 
     def test_unreadable_log_and_lists(self):
         R = "repos/o/cfgms/"

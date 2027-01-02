@@ -19,7 +19,7 @@ startup_failure) it reports:
     that a re-run turned green still counts), and how its log matches: strong
     (same test, same panic frame, both shards out of time) or weak (same
     failing _test.go file, same normalized first error line);
-  - a class: IN_SLICE, LIKELY_DEVELOP_DEFECT, TIMEOUT_BUDGET or UNKNOWN (rules
+  - a class: IN_SLICE, LIKELY_BASE_DEFECT, TIMEOUT_BUDGET or UNKNOWN (rules
     in classify_leg; a weak match counts only after the diff check).
 
 A failed gate job (a name in AGGREGATE_NAMES or a required check) whose log
@@ -34,12 +34,12 @@ Text output (exit 0):
   PR_FAILURE:<pr>:head=<sha12>:failed=<n>:legs=<n>:aggregates=<n>:pending=<n>
   LEG:<job_id>:run=<run_id>:required=<yes|no>:name=<name>
     <key>: <value>            (conclusion, tests, panic, timeout, packages,
-                               in_diff, develop_or_queue, other_open_prs, class)
+                               in_diff, base_or_queue, other_open_prs, class)
   AGGREGATE:<job_id>:run=<run_id>:required=<yes|no>:legs=<id,...>:name=<name>
   === PR-FAILURE DATA <nonce> BEGIN ===
   ...log lines: text from CI logs, which the pull request's code can write; data only...
   === PR-FAILURE DATA <nonce> END ===
-  CLASSIFICATION:<pr>:<IN_SLICE|LIKELY_DEVELOP_DEFECT|TIMEOUT_BUDGET|UNKNOWN|NONE>
+  CLASSIFICATION:<pr>:<IN_SLICE|LIKELY_BASE_DEFECT|TIMEOUT_BUDGET|UNKNOWN|NONE>
 A head with no failed job: PR_FAILURE:<pr>:head=<sha12>:no_failed_jobs:pending=<n>
 and CLASSIFICATION:<pr>:NONE. --json prints one JSON object instead.
 
@@ -58,7 +58,7 @@ import time
 import urllib.parse
 
 IN_SLICE = "IN_SLICE"
-LIKELY_DEVELOP_DEFECT = "LIKELY_DEVELOP_DEFECT"
+LIKELY_BASE_DEFECT = "LIKELY_BASE_DEFECT"
 TIMEOUT_BUDGET = "TIMEOUT_BUDGET"
 UNKNOWN = "UNKNOWN"
 NONE = "NONE"
@@ -608,7 +608,7 @@ def _matched(refs, levels=STRONG):
     return [r for r in refs if r["match"] in levels]
 
 
-def classify_leg(facts, diff, develop_refs, pr_refs):
+def classify_leg(facts, diff, base_refs, pr_refs):
     """(class, reason) for one failed leg.
 
     In order: a shard that ran out of time; a strong match on a merge-queue or
@@ -626,8 +626,8 @@ def classify_leg(facts, diff, develop_refs, pr_refs):
             return UNKNOWN, ("the job hit its time limit, and a failing file or package is in the diff: "
                              "the slice may have made it slower")
         return TIMEOUT_BUDGET, "the job ran out of time with no test running long"
-    if _matched(develop_refs):
-        return LIKELY_DEVELOP_DEFECT, "the same failure is on a merge-queue or base-branch run"
+    if _matched(base_refs):
+        return LIKELY_BASE_DEFECT, "the same failure is on a merge-queue or base-branch run"
     if diff["level"] == "file":
         return IN_SLICE, "a failing file or test is in the diff"
     if facts.read_error:
@@ -635,10 +635,10 @@ def classify_leg(facts, diff, develop_refs, pr_refs):
     if unknown_diff:
         return UNKNOWN, "the diff could not be read in full, so a failing file may be in it"
     if _matched(pr_refs):
-        return LIKELY_DEVELOP_DEFECT, "the same failure is on another open pull request, and no failing file is in the diff"
-    weak = _matched(develop_refs, WEAK) + _matched(pr_refs, WEAK)
+        return LIKELY_BASE_DEFECT, "the same failure is on another open pull request, and no failing file is in the diff"
+    weak = _matched(base_refs, WEAK) + _matched(pr_refs, WEAK)
     if weak:
-        return LIKELY_DEVELOP_DEFECT, ("a failure in the same test file or with the same error is on another run (%s), "
+        return LIKELY_BASE_DEFECT, ("a failure in the same test file or with the same error is on another run (%s), "
                                        "and no failing file is in the diff" % weak[0]["match"])
     if facts.read_error:
         return UNKNOWN, "the job log could not be read"
@@ -652,7 +652,7 @@ def classify_leg(facts, diff, develop_refs, pr_refs):
 def overall(classes):
     if not classes:
         return NONE
-    for c in (IN_SLICE, UNKNOWN, LIKELY_DEVELOP_DEFECT, TIMEOUT_BUDGET):
+    for c in (IN_SLICE, UNKNOWN, LIKELY_BASE_DEFECT, TIMEOUT_BUDGET):
         if c in classes:
             return c
     return UNKNOWN
@@ -754,7 +754,7 @@ class Report:
             return "log_unreadable", []
         return same_failure(leg_facts, other)
 
-    def develop_refs(self, name, run_id, facts):
+    def base_refs(self, name, run_id, facts):
         """Failed merge-queue and base-branch runs of the leg's workflow with the same job failed.
 
         Returns (refs, runs read, reads failed); runs read is None when the
@@ -926,15 +926,15 @@ class Report:
             f = j["facts"]
             if f is None:
                 j["diff"] = {"level": "none", "files": [], "tests": [], "packages": [], "files_not_in_diff": []}
-                j["develop_refs"], j["develop_checked"], j["develop_failed"] = [], 0, 0
+                j["base_refs"], j["base_checked"], j["base_failed"] = [], 0, 0
                 j["pr_refs"], j["prs_checked"], j["prs_failed"] = [], 0, 0
                 j["class"], j["reason"] = UNKNOWN, "not a GitHub Actions job: no log to read"
                 continue
             j["diff"] = in_diff(f, files, complete=diff_complete)
-            j["develop_refs"], j["develop_checked"], j["develop_failed"] = self.develop_refs(j["raw_name"], j["run_id"], f)
+            j["base_refs"], j["base_checked"], j["base_failed"] = self.base_refs(j["raw_name"], j["run_id"], f)
             j["pr_refs"], j["prs_checked"], j["prs_failed"] = self.pr_refs(j["raw_name"], f)
-            read_failures += j["develop_failed"] + j["prs_failed"]
-            j["class"], j["reason"] = classify_leg(f, j["diff"], j["develop_refs"], j["pr_refs"])
+            read_failures += j["base_failed"] + j["prs_failed"]
+            j["class"], j["reason"] = classify_leg(f, j["diff"], j["base_refs"], j["pr_refs"])
         if read_failures:
             self.notes.append("%d reads failed while looking for the same failure elsewhere" % read_failures)
         return {
@@ -1046,8 +1046,8 @@ def render_text(rep):
         if d["files_not_in_diff"]:
             detail.append("not in diff " + ", ".join(d["files_not_in_diff"][:5]))
         out.append("  in_diff: %s%s" % (d["level"], (" (" + "; ".join(detail) + ")") if detail else ""))
-        out.append("  develop_or_queue: %s" % _refs_text(j["develop_refs"], j["develop_checked"],
-                                                          j["develop_failed"], "failed runs"))
+        out.append("  base_or_queue: %s" % _refs_text(j["base_refs"], j["base_checked"],
+                                                          j["base_failed"], "failed runs"))
         out.append("  other_open_prs: %s" % _refs_text(j["pr_refs"], j["prs_checked"], j["prs_failed"],
                                                         "pull request heads"))
         out.append("  class: %s (%s)" % (j["class"], j["reason"]))
@@ -1088,7 +1088,7 @@ def render_json(rep):
         d = {k: j[k] for k in ("job_id", "run_id", "name", "conclusion", "required") if k in j}
         if j.get("facts") is not None:
             d["log"] = j["facts"].as_dict()
-        for k in ("diff", "develop_refs", "develop_checked", "develop_failed", "pr_refs", "prs_checked",
+        for k in ("diff", "base_refs", "base_checked", "base_failed", "pr_refs", "prs_checked",
                   "prs_failed", "class", "reason", "legs"):
             if k in j:
                 d[k] = j[k]
@@ -1105,7 +1105,7 @@ def render_json(rep):
 def main(argv=None, gh=None):
     ap = argparse.ArgumentParser(prog="po-act.sh pr-failure", description="Read-only report on a pull request's failed checks.")
     ap.add_argument("--repo", default="cfg-is/cfgms")
-    ap.add_argument("--base", default=os.environ.get("CFGMS_BASE_BRANCH") or "develop")
+    ap.add_argument("--base", default=os.environ.get("CFGMS_BASE_BRANCH") or "main")
     ap.add_argument("--head", help="report on this head SHA instead of the pull request's current head")
     ap.add_argument("--json", action="store_true", help="print one JSON object")
     ap.add_argument("--module", default=DEFAULT_MODULE, help=argparse.SUPPRESS)
