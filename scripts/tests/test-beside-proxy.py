@@ -521,6 +521,22 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(Upstream.seen, [])
         self.assertEqual(self.stats()["no_token"], 1)
 
+    def test_the_socket_file_is_there_only_when_the_proxy_listens(self):
+        # the callers wait for the file and then connect at once
+        real = os.chmod
+
+        def slow(path, *a, **k):
+            real(path, *a, **k)
+            if str(path).startswith(self.sock):
+                time.sleep(0.5)
+        os.chmod = slow
+        try:
+            self.start()
+            self.assertEqual(self.call()[0], 200)
+        finally:
+            os.chmod = real
+        self.assertEqual(os.stat(self.sock).st_mode & 0o777, 0o666)
+
     def test_the_proxy_exits_when_its_parent_exits(self):
         sock = os.path.join(self.tmp, "child.sock")
         code = ("import subprocess,sys,time\n"
