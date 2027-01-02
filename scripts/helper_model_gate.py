@@ -8,7 +8,8 @@ Only when CFGMS_AUTONOMOUS=true. Never checked: fork, and a call with no model t
 definition in $CLAUDE_PROJECT_DIR/.claude/agents/<type>.md that sets its own
 model:. An explicit Opus model on such an agent is gated like any other.
   * model names Opus -> brief needs `opus-class:` or `opus-after:` (see
-    metrics/helper_reason.py). For opus-after the named helper must appear in the
+    metrics/helper_reason.py). opus-class: large needs LARGE_FILES different file
+    paths in the brief; whether the piece could be split is not judged. For opus-after the named helper must appear in the
     session transcript (hook field transcript_path) as an earlier helper that was
     not Opus, by agentId or by its description in double quotes, and not still
     running (a background launch with no finish note). Success is not judged. A transcript that cannot be read leaves it unverified and allowed.
@@ -25,7 +26,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "metrics"))
-from helper_reason import CLASSES, parse_reason  # noqa: E402
+from helper_reason import CLASSES, LARGE_FILES, listed_files, parse_reason  # noqa: E402
 
 FORM = (
     "opus-class: " + "|".join(CLASSES) + " -- <what>   or   "
@@ -141,6 +142,12 @@ def decide(payload: object, env: dict[str, str]) -> str | None:
     kind, value = reason
     if kind == "bad":
         return f"BLOCKED: Opus reason is malformed ({value}). Form: {FORM}"
+    if kind == "class" and value == "large":
+        named = listed_files(ti.get("prompt"))
+        if named < LARGE_FILES:
+            return (f"BLOCKED: opus-class large is for a piece that changes {LARGE_FILES} or more files and "
+                    f"cannot be split. This brief names {named}. List each file by its full path "
+                    "(folder/name.ext), or split the piece, or pass model: sonnet.")
     if kind == "after":
         state = helper_state(payload.get("transcript_path"), value)
         if state == "missing":

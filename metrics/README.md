@@ -15,6 +15,10 @@ Part of epic #3026 (pipeline cost engineering); this directory is story #3027.
 # Helpers per model, and the redo rate (Sonnet helpers followed by opus-after)
 .claude/tooling/metrics/token_report.py --helper-report --since 7
 
+# Which model wrote each slice round, and how the round ended (an estimate; its
+# docstring states the limits). Run keys can be private item ids: do not publish.
+.claude/tooling/metrics/slice_models.py --since 7
+
 # Spend by model, by pipeline segment, by day
 .claude/tooling/metrics/token_report.py --group-by model
 .claude/tooling/metrics/token_report.py --group-by segment --top 20
