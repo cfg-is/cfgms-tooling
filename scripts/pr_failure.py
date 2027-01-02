@@ -278,15 +278,28 @@ class LogFacts:
                     out.append(cand)
         return out
 
-    def top_tests(self):
-        names = [top_test(t["name"]) for t in self.tests]
+    def failed_names(self):
+        names = [t["name"] for t in self.tests]
         if self.timeout_kind() == "hung":
-            names += [top_test(n) for n, s in self.timeout["running"] if s is not None and s >= HUNG_TEST_SECS]
-        out = []
-        for n in names:
-            if n not in out:
-                out.append(n)
-        return out
+            names += [n for n, s in self.timeout["running"] if s is not None and s >= HUNG_TEST_SECS]
+        return list(dict.fromkeys(names))
+
+    def top_tests(self):
+        return list(dict.fromkeys(top_test(n) for n in self.failed_names()))
+
+    def leaf_tests(self):
+        """The failures themselves: a parent fails only because its subtest did,
+        so two runs with one parent in common may have different failures."""
+        names = self.failed_names()
+        parents = {n[:i] for n in names for i, c in enumerate(n) if c == "/"}
+        return [n for n in names if n not in parents]
+
+    def one_test_failure(self):
+        """One failing test (or one panic) and nothing else, its own package aside."""
+        return (len(self.leaf_tests()) + len(self.panic_places()) == 1
+                and self.timeout_kind() in (None, "hung")
+                and len(self.packages) <= 1
+                and not (self.compile_files or self.build_failed or self.unsafe_tests or self.unsafe_paths))
 
     def panic_func(self):
         for p in self.panics:
@@ -296,6 +309,12 @@ class LogFacts:
                 if fr["func"]:
                     return fr["func"]
         return None
+
+    def panic_places(self):
+        """For each panic that is not a timeout: its first function in this
+        repository, or "" when the log shows none."""
+        return [next((fr["func"] for fr in p["frames"] if fr["func"]), "")
+                for p in self.panics if not p.get("timeout")]
 
     def panic_frame(self):
         for p in self.panics:
@@ -603,13 +622,13 @@ WEAK = ("same_file", "same_error")
 def same_failure(a, b):
     """How job log b's failure matches job log a's.
 
-    Strong: same_test (a failing test in common), same_panic (same first frame
+    Strong: same_test (a failing test, or subtest, in common), same_panic (same first frame
     in this repository), same_timeout (both shards ran out of time). Weak:
     same_file (a failing _test.go file in common, such as two tests of one file
     that hit the same shared-state flake), same_error (the same normalized
     first error line). Else job_only.
     """
-    common = sorted(set(a.top_tests()) & set(b.top_tests()))
+    common = sorted(set(a.leaf_tests()) & set(b.leaf_tests()))
     if common:
         return "same_test", common
     pa, pb = a.panic_func(), b.panic_func()
@@ -626,15 +645,15 @@ def same_failure(a, b):
     return "job_only", []
 
 
-NO_COVER = {"tests": [], "panic": False, "timeout": False, "files": [], "packages": [], "builds": []}
+NO_COVER = {"tests": [], "panics": [], "timeout": False, "files": [], "packages": [], "builds": []}
 
 
 def covers(a, b):
     """What of job log a's failures is also in job log b."""
     def both(x, y):
         return sorted(set(x) & set(y))
-    return {"tests": both(a.top_tests(), b.top_tests()),
-            "panic": a.panic_func() is not None and a.panic_func() == b.panic_func(),
+    return {"tests": both(a.leaf_tests(), b.leaf_tests()),
+            "panics": both(filter(None, a.panic_places()), filter(None, b.panic_places())),
             "timeout": a.timeout_kind() == "budget" and b.timeout_kind() == "budget",
             "files": both(a.compile_files, b.compile_files),
             "packages": both(a.packages, b.packages),
@@ -648,18 +667,18 @@ def _matched(refs, levels=STRONG):
     return [r for r in refs if r["match"] in levels]
 
 
-def unexplained(facts, refs, levels=STRONG):
-    """The leg's failures that no match in refs has. A shared flake does not
+def unexplained(facts, refs):
+    """The leg's failures that no strong match in refs has. A shared flake does not
     explain the other failures: another test, a panic, a shard out of time, a
     compile or check error, a package that failed (with or without a named
     test), or a name that was dropped."""
-    got = [r["covers"] for r in _matched(refs, levels)]
+    got = [r["covers"] for r in _matched(refs)]
 
     def left(mine, key):
         seen = {x for c in got for x in c[key]}
         return [x for x in mine if x not in seen]
-    out = left(facts.top_tests(), "tests")
-    if facts.panic_func() is not None and not any(c["panic"] for c in got):
+    out = left(facts.leaf_tests(), "tests")
+    if left(facts.panic_places(), "panics"):
         out.append("panic")
     if facts.timeout_kind() == "budget" and not any(c["timeout"] for c in got):
         out.append("timeout")
@@ -683,8 +702,8 @@ def classify_leg(facts, diff, base_refs, pr_refs):
     file of the diff; strong matches on merge-queue or base-branch runs that
     explain every failure of the leg; a failing file or test in the diff; a
     diff that could not be read in full (UNKNOWN); strong matches anywhere
-    that explain every failure, or a weak match of a leg with one unexplained
-    failure at most; else UNKNOWN.
+    that explain every failure, or a weak match of a leg whose only failure is
+    one test; else UNKNOWN.
     """
     kind = facts.timeout_kind()
     unknown_diff = diff["level"] == "unknown"
@@ -694,7 +713,7 @@ def classify_leg(facts, diff, base_refs, pr_refs):
         if diff["level"] == "file":
             return IN_SLICE, "a failing file or test is in the diff"
         return UNKNOWN, "the job log was read only in part, so it may have other failures"
-    if kind == "budget" and not facts.tests and not facts.unsafe_tests and facts.panic_func() is None:
+    if kind == "budget" and not facts.tests and not facts.unsafe_tests and not facts.panic_places():
         if facts.timeout is None and unknown_diff:
             return UNKNOWN, "the job hit its time limit, and the diff could not be read in full"
         if facts.timeout is None and diff["level"] != "none":
@@ -714,7 +733,7 @@ def classify_leg(facts, diff, base_refs, pr_refs):
     if _matched(refs) and not left:
         return LIKELY_BASE_DEFECT, "the same failure is on another open pull request, and no failing file is in the diff"
     weak = _matched(refs, WEAK)
-    if weak and len(unexplained(facts, refs, STRONG + WEAK)) <= 1:
+    if weak and facts.one_test_failure():
         return LIKELY_BASE_DEFECT, ("a failure in the same test file or with the same error is on another run (%s), "
                                     "and no failing file is in the diff" % weak[0]["match"])
     if _matched(refs) or weak:

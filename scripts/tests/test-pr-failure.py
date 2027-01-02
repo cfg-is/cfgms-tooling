@@ -976,6 +976,64 @@ class ReadErrors(unittest.TestCase):
             self.with_queue_failure(a, logs, self.FLAKE + extra)
             self.assertEqual(self.build(a, logs)["classification"], prf.LIKELY_BASE_DEFECT, extra)
 
+    def test_a_weak_match_never_explains_a_second_failure(self):
+        # one queue run has the flake, another only a different test of the flake's file
+        pkg = "FAIL\tgithub.com/cfgis/cfgms/pkg/%s"
+        other = ["--- FAIL: TestOther (0.00s)\n", "    flake_test.go:9: y\n", pkg % "z" + "\t0.1s\n"]
+        for extra, missing in (([pkg % "z" + " [build failed]\n"], "build of pkg/z"),
+                               (self.MINE, "TestMine")):
+            a, logs = self.weak_world(leg_log=self.FLAKE + extra)
+            self.with_queue_failure(a, logs, self.FLAKE + [pkg % "z" + "\t0.1s\n"])
+            a[self.R + "actions/workflows/4/runs?event=merge_group&status=failure&per_page=10"]["workflow_runs"].append(
+                {"id": 80, "head_branch": "gh-readonly-queue/develop/pr-9-abc"})
+            a[self.R + "actions/runs/80/jobs?filter=all&per_page=100"] = {"jobs": [
+                {"id": 81, "name": "leg", "conclusion": "failure"}]}
+            logs[self.R + "actions/jobs/81/logs"] = other
+            a[self.R + "pulls/5/files?per_page=100&page=1"] = [{"filename": "pkg/a/a.go"}]
+            rep = self.build(a, logs)
+            self.assertEqual(rep["classification"], prf.UNKNOWN, missing)
+            self.assertIn("not seen: " + missing, rep["legs"][0]["reason"])
+
+    def test_a_panic_with_no_known_place_and_a_second_panic_count(self):
+        boom = ["panic: boom\n", "github.com/cfgis/cfgms/pkg/%s.Boom(0x1)\n", "\t/w/cfgms/cfgms/pkg/%s/z.go:9 +0x1\n"]
+
+        def at(d):
+            return [boom[0], boom[1] % d, boom[2] % d]
+        for mine, queue in ((self.FLAKE + ["panic: lost\n"], self.FLAKE),
+                            (self.FLAKE + ["panic: lost\n"], self.FLAKE + ["panic: lost\n"]),
+                            (at("y") + ["ok  \tx\n"] + at("z"), at("y"))):
+            a, logs = self.weak_world(leg_log=mine)
+            self.with_queue_failure(a, logs, queue)
+            rep = self.build(a, logs)
+            self.assertEqual(rep["classification"], prf.UNKNOWN)
+            self.assertIn("not seen: panic", rep["legs"][0]["reason"])
+        a, logs = self.weak_world(leg_log=at("y"))
+        self.with_queue_failure(a, logs, at("y"))
+        self.assertEqual(self.build(a, logs)["classification"], prf.LIKELY_BASE_DEFECT)
+
+    def test_two_subtests_of_one_test_are_two_failures(self):
+        def log(sub):
+            return ["--- FAIL: TestT (0.00s)\n", "    --- FAIL: TestT/%s (0.00s)\n" % sub, "        t_test.go:3: x\n",
+                    "FAIL\tgithub.com/cfgis/cfgms/pkg/a\t0.1s\n"]
+        a, logs = self.weak_world(leg_log=log("mine"))
+        a[self.R + "pulls/5/files?per_page=100&page=1"] = [{"filename": "pkg/a/t_test.go"}]
+        self.with_queue_failure(a, logs, log("flaky"))
+        self.assertEqual(self.build(a, logs)["classification"], prf.IN_SLICE)
+        self.with_queue_failure(a, logs, log("mine"))
+        self.assertEqual(self.build(a, logs)["classification"], prf.LIKELY_BASE_DEFECT)
+        facts = prf.parse_log(log("mine"))
+        self.assertEqual((facts.top_tests(), facts.leaf_tests()), (["TestT"], ["TestT/mine"]))
+
+    def test_one_shared_error_in_two_packages_is_a_base_defect(self):
+        def log(test, d):
+            return ["--- FAIL: %s (0.00s)\n" % test, "    %s_test.go:3:\n" % d, "        Error:  database is locked (5) (SQLITE_BUSY)\n",
+                    "FAIL\tgithub.com/cfgis/cfgms/pkg/%s\t0.1s\n" % d]
+        a, logs = self.weak_world(leg_log=log("TestA", "a"))
+        self.with_queue_failure(a, logs, log("TestB", "b"))
+        rep = self.build(a, logs)
+        self.assertEqual(rep["legs"][0]["base_refs"][0]["match"], "same_error")
+        self.assertEqual(rep["classification"], prf.LIKELY_BASE_DEFECT)
+
     def test_a_package_that_only_failed_a_test_elsewhere_does_not_explain_a_build_failure(self):
         pkg = "FAIL\tgithub.com/cfgis/cfgms/pkg/z"
         a, logs = self.weak_world(leg_log=self.FLAKE + [pkg + " [build failed]\n"])
